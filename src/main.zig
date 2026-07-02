@@ -4,7 +4,6 @@ const linux = std.os.linux;
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
-    const io = init.io;
 
     //CLI commands
     var args = try init.minimal.args.iterateAllocator(allocator);
@@ -12,26 +11,38 @@ pub fn main(init: std.process.Init) !void {
 
     _ = args.next() orelse return;
 
-    var child_args: std.ArrayList([]const u8) = .empty;
+    var child_args: std.ArrayList(?[*:0]const u8) = .empty;
+    defer child_args.deinit(allocator);
+
     while (args.next()) |arg| {
-        try child_args.append(allocator, arg);
+        try child_args.append(allocator, arg.ptr);
     }
 
-    const argsv = try child_args.toOwnedSlice(allocator);
-    print("parsed {any}\n", .{argsv.len});
+    if (child_args.items.len == 0) {
+        try child_args.append(allocator, "/bin/sh");
+    }
 
-    const pid = linux.fork();
-    if (pid < 0) {
-        print("broke", .{});
+    const argv = try child_args.toOwnedSliceSentinel(allocator, null);
+    defer allocator.free(argv);
+
+    const fork_rc = linux.fork();
+    if (linux.errno(fork_rc) != .SUCCESS) {
+        print("fork failed: errno={s} ({d})\n", .{
+            @tagName(linux.errno(fork_rc)),
+            @intFromEnum(linux.errno(fork_rc)),
+        });
         return;
     }
 
-    if (pid == 0) {
+    if (fork_rc == 0) {
         // Child process
-        try runChild(io);
+        try runChild(argv);
     } else {
         // Parent process
-        print("this is parent process. Childs pid {any}\n", .{pid});
+        const pid: linux.pid_t = @intCast(fork_rc);
+        var child_status: u32 = 0;
+        try executeSyscall("waitpid", linux.waitpid, .{ pid, &child_status, 0 });
+        linux.exit(@intCast((child_status >> 8) & 0xff)); // NOTE: This is a bitwise math
     }
 }
 
@@ -42,34 +53,30 @@ const SyscallError = error{
     PivotRootFailed,
 };
 
-fn runChild(io: std.Io) SyscallError!void {
+fn runChild(argv: [*:null]const ?[*:0]const u8) SyscallError!void {
     try executeSyscall("unshare", linux.unshare, .{linux.CLONE.NEWNS});
 
     try executeSyscall("mount private", linux.mount, .{ null, "/", null, linux.MS.PRIVATE | linux.MS.REC, 0 });
 
-    try executeSyscall("mkdir old root", linux.mkdir, .{ "./test/old_root", 0o755 });
+    try executeSyscall("mkdir old root", linux.mkdir, .{ "./rootfs/old_root", 0o755 });
 
-    try executeSyscall("mount", linux.mount, .{ "./test", "./mount_point", null, linux.MS.BIND | linux.MS.REC, 0 });
+    try executeSyscall("mount", linux.mount, .{ "./rootfs", "./mount_point", null, linux.MS.BIND | linux.MS.REC, 0 });
 
     try executeSyscall("pivot_root", linux.pivot_root, .{ "./mount_point", "./mount_point/old_root" });
 
     try executeSyscall("chdir", linux.chdir, .{"/"});
-    const file = std.Io.Dir.openFileAbsolute(io, "/file1.txt", .{}) catch {
-        print("marker not visible after pivot\n", .{});
-        return;
-    };
-    defer file.close(io);
-
-    const stat = file.stat(io) catch {
-        print("could not stat marker after pivot\n", .{});
-        return SyscallError.General;
-    };
-    print("marker size after pivot: {d}\n", .{stat.size});
 
     // MUST DELETE old root
     try executeSyscall("unmount old_root", linux.umount2, .{ "/old_root", linux.MNT.DETACH });
 
     try executeSyscall("delete old_root", linux.rmdir, .{"/old_root"});
+
+    // Mount proc
+    try executeSyscall("mount proc", linux.mount, .{ "proc", "/proc", "proc", 0, 0 });
+
+    const exec_path = argv[0] orelse return SyscallError.General;
+    const envp = [_:null]?[*:0]const u8{ "PATH=/usr/bin:/bin", null };
+    try executeSyscall("execve", linux.execve, .{ exec_path, argv, &envp });
 }
 
 fn executeSyscall(name: []const u8, func: anytype, args: anytype) SyscallError!void {
