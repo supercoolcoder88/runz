@@ -1,6 +1,7 @@
 const std = @import("std");
 const print = std.debug.print;
 const linux = std.os.linux;
+const AT_FDCWD = -100;
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -46,8 +47,12 @@ pub fn main(init: std.process.Init) !void {
     } else {
         // Parent process
         const pid: linux.pid_t = @intCast(fork_rc);
+
+        try setupCgroup(allocator, pid);
+
         var child_status: u32 = 0;
         try executeSyscall("waitpid", linux.waitpid, .{ pid, &child_status, 0 });
+        _ = linux.rmdir("/sys/fs/cgroup/runz/container");
         linux.exit(@intCast((child_status >> 8) & 0xff)); // NOTE: This is a bitwise math
     }
 }
@@ -58,6 +63,74 @@ const SyscallError = error{
     MountFailed,
     PivotRootFailed,
 };
+
+fn setupCgroup(allocator: std.mem.Allocator, pid: linux.pid_t) SyscallError!void {
+    const cgroup_root_rc = linux.mkdir("/sys/fs/cgroup/runz", 0o755);
+    const cgroup_root_errno = linux.errno(cgroup_root_rc);
+    if (cgroup_root_errno != .SUCCESS and cgroup_root_errno != .EXIST) {
+        return syscallError("mkdir cgroup root", .{}, cgroup_root_errno);
+    }
+
+    const subtree_control_fd_rc = linux.openat(AT_FDCWD, "/sys/fs/cgroup/runz/cgroup.subtree_control", .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(subtree_control_fd_rc) != .SUCCESS) {
+        return syscallError("open cgroup.subtree_control", .{}, linux.errno(subtree_control_fd_rc));
+    }
+    const subtree_control_fd: i32 = @intCast(subtree_control_fd_rc);
+    defer _ = linux.close(subtree_control_fd);
+
+    const controllers = "+cpu +memory\n";
+    const controllers_write_rc = linux.write(subtree_control_fd, controllers.ptr, controllers.len);
+    if (linux.errno(controllers_write_rc) != .SUCCESS) {
+        return syscallError("write cgroup.subtree_control", .{}, linux.errno(controllers_write_rc));
+    }
+
+    const cgroup_rc = linux.mkdir("/sys/fs/cgroup/runz/container", 0o755);
+    const cgroup_errno = linux.errno(cgroup_rc);
+    if (cgroup_errno != .SUCCESS and cgroup_errno != .EXIST) {
+        return syscallError("mkdir cgroup", .{}, cgroup_errno);
+    }
+
+    const memory_fd_rc = linux.openat(AT_FDCWD, "/sys/fs/cgroup/runz/container/memory.max", .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(memory_fd_rc) != .SUCCESS) {
+        return syscallError("open memory.max", .{}, linux.errno(memory_fd_rc));
+    }
+    const memory_fd: i32 = @intCast(memory_fd_rc);
+    defer _ = linux.close(memory_fd);
+
+    const memory_limit = "67108864\n";
+    const memory_write_rc = linux.write(memory_fd, memory_limit.ptr, memory_limit.len);
+    if (linux.errno(memory_write_rc) != .SUCCESS) {
+        return syscallError("write memory.max", .{}, linux.errno(memory_write_rc));
+    }
+
+    const cpu_fd_rc = linux.openat(AT_FDCWD, "/sys/fs/cgroup/runz/container/cpu.max", .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(cpu_fd_rc) != .SUCCESS) {
+        return syscallError("open cpu.max", .{}, linux.errno(cpu_fd_rc));
+    }
+    const cpu_fd: i32 = @intCast(cpu_fd_rc);
+    defer _ = linux.close(cpu_fd);
+
+    const cpu_limit = "50000 100000\n";
+    const cpu_write_rc = linux.write(cpu_fd, cpu_limit.ptr, cpu_limit.len);
+    if (linux.errno(cpu_write_rc) != .SUCCESS) {
+        return syscallError("write cpu.max", .{}, linux.errno(cpu_write_rc));
+    }
+
+    const cgroup_procs_fd_rc = linux.openat(AT_FDCWD, "/sys/fs/cgroup/runz/container/cgroup.procs", .{ .ACCMODE = .WRONLY }, 0);
+    if (linux.errno(cgroup_procs_fd_rc) != .SUCCESS) {
+        return syscallError("open cgroup.procs", .{}, linux.errno(cgroup_procs_fd_rc));
+    }
+    const cgroup_procs_fd: i32 = @intCast(cgroup_procs_fd_rc);
+    defer _ = linux.close(cgroup_procs_fd);
+
+    const pid_text = std.fmt.allocPrint(allocator, "{d}\n", .{pid}) catch return SyscallError.General;
+    defer allocator.free(pid_text);
+
+    const cgroup_procs_write_rc = linux.write(cgroup_procs_fd, pid_text.ptr, pid_text.len);
+    if (linux.errno(cgroup_procs_write_rc) != .SUCCESS) {
+        return syscallError("write cgroup.procs", .{}, linux.errno(cgroup_procs_write_rc));
+    }
+}
 
 fn runChild(argv: [*:null]const ?[*:0]const u8) SyscallError!void {
     try setupNetworkNamespace();
