@@ -25,6 +25,12 @@ pub fn main(init: std.process.Init) !void {
     const argv = try child_args.toOwnedSliceSentinel(allocator, null);
     defer allocator.free(argv);
 
+    const mkdir_rc = linux.mkdir("./rootfs/old_root", 0o755);
+    const mkdir_errno = linux.errno(mkdir_rc);
+    if (mkdir_errno != .SUCCESS and mkdir_errno != .EXIST) {
+        return syscallError("mkdir old root", .{}, mkdir_errno);
+    }
+
     // Unshare PID namespace, the child process will run as PID 1
     try executeSyscall("unshare pid", linux.unshare, .{linux.CLONE.NEWPID});
 
@@ -54,6 +60,7 @@ const SyscallError = error{
 };
 
 fn runChild(argv: [*:null]const ?[*:0]const u8) SyscallError!void {
+    try setupNetworkNamespace();
     try setupMountNamespace();
     try setupUTSNamespace();
 
@@ -63,11 +70,7 @@ fn runChild(argv: [*:null]const ?[*:0]const u8) SyscallError!void {
     // Fork again for PID reaping
     const exec_process = linux.fork();
     if (linux.errno(exec_process) != .SUCCESS) {
-        print("fork exec process failed: errno={s} ({d})\n", .{
-            @tagName(linux.errno(exec_process)),
-            @intFromEnum(linux.errno(exec_process)),
-        });
-        return SyscallError.General;
+        return syscallError("fork exec process", .{}, linux.errno(exec_process));
     }
 
     if (exec_process == 0) {
@@ -83,11 +86,7 @@ fn runChild(argv: [*:null]const ?[*:0]const u8) SyscallError!void {
             const wait_errno = linux.errno(wait_rc);
 
             if (wait_errno != .SUCCESS) {
-                print("waitpid failed: errno={s} ({d})\n", .{
-                    @tagName(wait_errno),
-                    @intFromEnum(wait_errno),
-                });
-                return SyscallError.General;
+                return syscallError("waitpid", .{}, wait_errno);
             }
 
             const reaped_pid: linux.pid_t = @intCast(wait_rc);
@@ -106,11 +105,7 @@ fn runChild(argv: [*:null]const ?[*:0]const u8) SyscallError!void {
             if (wait_errno == .CHILD) break;
 
             if (wait_errno != .SUCCESS) {
-                print("waitpid reap failed: errno={s} ({d})\n", .{
-                    @tagName(wait_errno),
-                    @intFromEnum(wait_errno),
-                });
-                return SyscallError.General;
+                return syscallError("waitpid reap", .{}, wait_errno);
             }
 
             if (wait_rc == 0) break;
@@ -129,13 +124,16 @@ fn runChild(argv: [*:null]const ?[*:0]const u8) SyscallError!void {
     }
 }
 
+/// Gives the container its own network stack.
+fn setupNetworkNamespace() SyscallError!void {
+    try executeSyscall("unshare net", linux.unshare, .{linux.CLONE.NEWNET});
+}
+
 /// Unshares mount namespace and mounts a new directory with Alpine rootfs
 fn setupMountNamespace() SyscallError!void {
     try executeSyscall("unshare", linux.unshare, .{linux.CLONE.NEWNS});
 
     try executeSyscall("mount private", linux.mount, .{ null, "/", null, linux.MS.PRIVATE | linux.MS.REC, 0 });
-
-    try executeSyscall("mkdir old root", linux.mkdir, .{ "./rootfs/old_root", 0o755 });
 
     try executeSyscall("mount", linux.mount, .{ "./rootfs", "./mount_point", null, linux.MS.BIND | linux.MS.REC, 0 });
 
@@ -149,7 +147,7 @@ fn setupMountNamespace() SyscallError!void {
     try executeSyscall("delete old_root", linux.rmdir, .{"/old_root"});
 
     // Mount proc
-    try executeSyscall("mount proc", linux.mount, .{ "proc", "/proc", "proc", 0, 0 });
+    try executeSyscall("mount proc", linux.mount, .{ "proc", "/proc", "proc", linux.MS.NOSUID | linux.MS.NOEXEC | linux.MS.NODEV, 0 });
 }
 
 /// Setups a new UTS namespace
@@ -165,13 +163,16 @@ fn executeSyscall(name: []const u8, func: anytype, args: anytype) SyscallError!v
     const status = linux.errno(rc);
 
     if (status != .SUCCESS) {
-        print("{s} failed: errno={s} ({d})\n", .{
-            name,
-            @tagName(status),
-            @intFromEnum(status),
-        });
-        return SyscallError.General;
+        return syscallError("{s}", .{name}, status);
     }
 
     return;
+}
+
+fn syscallError(comptime context_fmt: []const u8, context_args: anytype, err: anytype) SyscallError {
+    print(context_fmt ++ " failed: errno={s} ({d})\n", context_args ++ .{
+        @tagName(err),
+        @intFromEnum(err),
+    });
+    return SyscallError.General;
 }

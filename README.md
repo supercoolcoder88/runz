@@ -1,14 +1,15 @@
 # TODO
-User namespace
 cgroups
-Network namespace + loopback
+
+# Out of scope
 veth + bridge + NAT
 Runtime state (container ID, ps, stop, logs)
-OCI image support Development Order
-
+User namespace
 # Done
 - CLI skeleton
 - Unshared and mount namespace
 - Alpine rootfs prepared
 - PID namespace + PID 1 reaping
-UTS namespace + hostname + IPC namespace (cheap, bundle them)
+- UTS namespace + hostname + IPC namespace (cheap, bundle them)
+- Network namespace + loopback
+
